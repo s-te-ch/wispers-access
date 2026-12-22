@@ -8102,7 +8102,7 @@ dependencies = [
 
 [[package]]
 name = "waserver"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "bytes",
