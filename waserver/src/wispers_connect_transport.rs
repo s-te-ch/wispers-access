@@ -110,7 +110,9 @@ pub struct HostNode {
     hub_session: RwLock<Option<wc::ServingHandle>>,
 }
 
-pub async fn bind(share: &str, state: storage::StateDb) -> Result<HostNode> {
+/// Restores the share's host node. Returns `None` if we got a shutdown
+/// signal while doing so.
+pub async fn bind(share: &str, state: storage::StateDb) -> Result<Option<HostNode>> {
     let Some(wcs) = state.wispers_connect_state()? else {
         anyhow::bail!("Share {} has no Wispers Connect credentials", share);
     };
@@ -118,20 +120,28 @@ pub async fn bind(share: &str, state: storage::StateDb) -> Result<HostNode> {
     if let Some(backend) = wcs.backend.as_deref() {
         node_storage.override_hub_addr(backend);
     }
-    let node = Arc::new(node_storage.restore_or_init_node().await?);
+    // Restoring a registered node fetches its roster from the hub.
+    let restored = retry_while_hub_unreachable("restoring the Wispers node", || {
+        node_storage.restore_or_init_node()
+    })
+    .await?;
+    let Some(node) = restored else {
+        return Ok(None);
+    };
+    let node = Arc::new(node);
     if !node.is_registered() {
         anyhow::bail!("Wispers Connect node is not registered");
     }
     let Some(cg_id) = node.connectivity_group_id() else {
         anyhow::bail!("host node not registered");
     };
-    Ok(HostNode {
+    Ok(Some(HostNode {
         connectivity_group_id: cg_id.to_string(),
         wcbe_client: wcbe::Client::new(&wcs.api_key, &wcbe::api_base(wcs.backend.as_deref())),
         backend: wcs.backend,
         node,
         hub_session: RwLock::new(None),
-    })
+    }))
 }
 
 impl serving::HostNode for HostNode {
@@ -163,11 +173,13 @@ impl serving::HostNode for HostNode {
 impl HostNode {
     /// Connects to the hub and serves until the session ends or a signal.
     async fn serve(&self, serving_handle: ServingHandle) -> Result<ExitReason> {
-        let (session_handle, session, mut incoming) = self
-            .node
-            .start_serving()
-            .await
-            .context("starting Wispers node serving loop")?;
+        let started = retry_while_hub_unreachable("starting Wispers node serving loop", || {
+            self.node.start_serving()
+        })
+        .await?;
+        let Some((session_handle, session, mut incoming)) = started else {
+            return Ok(ExitReason::Signal);
+        };
         *self.hub_session.write().await = Some(session_handle);
         serving_handle.set_reachable().await;
         info!("Connected to hub");
@@ -363,6 +375,66 @@ fn handle_session_end(
     Ok(())
 }
 
+//-- Hub outages ---------------------------------------------------------------
+
+/// Runs `attempt` until it succeeds, fails for good, or a shutdown signal
+/// arrives (`Ok(None)`). While the hub, or the backend behind it, is
+/// unreachable, it waits and tries again: an outage must not look like a
+/// broken share. Exiting instead would hand the retry to the process
+/// supervisor, and the container's supervisord counts an exit within
+/// seconds of starting as "cannot start": after three of those it gives up
+/// for good, and the share stays down after the hub is back.
+async fn retry_while_hub_unreachable<T, F, Fut>(what: &str, mut attempt: F) -> Result<Option<T>>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, wc::NodeStateError>>,
+{
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+    let mut delay = HUB_RETRY_FIRST;
+    loop {
+        let result = tokio::select! {
+            result = attempt() => result,
+            _ = &mut shutdown => return Ok(None),
+        };
+        let e = match result {
+            Ok(value) => return Ok(Some(value)),
+            Err(e) if is_hub_outage(&e) => e,
+            Err(e) => return Err(anyhow::Error::new(e).context(what.to_owned())),
+        };
+        warn!(error = %e, retry_in = ?delay, "{what}: hub unreachable, retrying");
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = &mut shutdown => return Ok(None),
+        }
+        delay = (delay * 2).min(HUB_RETRY_MAX);
+    }
+}
+
+const HUB_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
+const HUB_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Tells whether `e` goes away by itself: the hub can't be reached, or it
+/// can't reach its own backend (it answers Unavailable or Internal then).
+/// Anything else, e.g. a node removed from its group (Unauthenticated,
+/// NotFound) or a version the hub refuses, needs someone to act.
+fn is_hub_outage(e: &wc::NodeStateError) -> bool {
+    use tonic::Code;
+    match e {
+        wc::NodeStateError::Hub(wc::HubError::Connection(_)) => true,
+        wc::NodeStateError::Hub(wc::HubError::Rpc(status)) => matches!(
+            status.code(),
+            Code::Unavailable
+                | Code::DeadlineExceeded
+                | Code::Internal
+                | Code::Unknown
+                | Code::ResourceExhausted
+                | Code::Aborted
+        ),
+        _ => false,
+    }
+}
+
 //-- `waserver revoke` implementation ------------------------------------------
 
 /// Revokes the node. Through the daemon when it runs, so the serving host
@@ -530,6 +602,80 @@ mod tests {
         );
         assert_eq!(parse_user_id(r#"{"userId": ""}"#), None);
         assert_eq!(parse_user_id("not json"), None);
+    }
+
+    fn rpc(status: tonic::Status) -> wc::NodeStateError {
+        wc::NodeStateError::Hub(wc::HubError::Rpc(status))
+    }
+
+    #[test]
+    fn hub_outages_are_told_from_lasting_errors() {
+        use tonic::Status;
+        // What the hub answered while its backend was unreachable.
+        assert!(is_hub_outage(&rpc(Status::unavailable("be down"))));
+        assert!(is_hub_outage(&rpc(Status::internal("be down"))));
+        assert!(is_hub_outage(&rpc(Status::deadline_exceeded("slow"))));
+
+        assert!(!is_hub_outage(&rpc(Status::unauthenticated("removed"))));
+        assert!(!is_hub_outage(&rpc(Status::not_found("no node"))));
+        assert!(!is_hub_outage(&wc::NodeStateError::NotRegistered));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_through_a_hub_outage() {
+        let mut calls = 0;
+        let started = tokio::time::Instant::now();
+        let result = retry_while_hub_unreachable("test", || {
+            calls += 1;
+            let n = calls;
+            async move {
+                if n < 4 {
+                    Err(rpc(tonic::Status::unavailable("down")))
+                } else {
+                    Ok(n)
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Some(4));
+        // Waited 1 + 2 + 4 s between the four attempts.
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(7));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn caps_the_wait_between_retries() {
+        let mut calls = 0;
+        let started = tokio::time::Instant::now();
+        let result = retry_while_hub_unreachable("test", || {
+            calls += 1;
+            let n = calls;
+            async move {
+                if n < 8 {
+                    Err(rpc(tonic::Status::unavailable("down")))
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Some(()));
+        // 1 + 2 + 4 + 8 + 16 + 30 + 30 s.
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(91));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gives_up_at_once_on_lasting_errors() {
+        let mut calls = 0;
+        let result: Result<Option<()>> = retry_while_hub_unreachable("restoring", || {
+            calls += 1;
+            async { Err(rpc(tonic::Status::unauthenticated("removed"))) }
+        })
+        .await;
+        assert_eq!(calls, 1);
+        let msg = format!("{:#}", result.unwrap_err());
+        assert!(msg.starts_with("restoring: "), "{msg}");
     }
 
     #[test]

@@ -28,7 +28,11 @@ pub async fn serve(share: &str) -> Result<()> {
     let transport = state.transport()?;
     let host_node: Arc<dyn HostNode> = match transport {
         TransportKind::WispersConnect => {
-            Arc::new(wispers_connect_transport::bind(share, state.clone()).await?)
+            match wispers_connect_transport::bind(share, state.clone()).await? {
+                Some(node) => Arc::new(node),
+                // We got a shutdown signal during bind(). Exit normally.
+                None => return Ok(()),
+            }
         }
         TransportKind::Iroh => Arc::new(iroh_transport::bind(share, state.clone()).await?),
     };
